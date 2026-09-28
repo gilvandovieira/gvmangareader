@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import type { Manga, Page } from '../model/manga';
+import { measureSince } from '../perf';
 import { bookId } from '../storage/progress';
 
 const IMAGE_TYPES: Record<string, string> = {
@@ -51,6 +52,8 @@ export async function openCbz(file: File): Promise<Cbz> {
 export async function readPage(zip: JSZip, page: Page): Promise<Blob> {
   const entry = zip.file(page.path);
   if (!entry) throw new Error(`Missing archive entry: ${page.path}`);
+  const start = performance.now();
   const data = await entry.async('arraybuffer');
+  measureSince('zip:extract', start, { page: page.index });
   return new Blob([data], { type: IMAGE_TYPES[extension(page.path)] });
 }
