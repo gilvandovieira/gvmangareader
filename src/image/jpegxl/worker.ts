@@ -1,17 +1,40 @@
 import decode from '@jsquash/jxl/decode';
 
-export type DecodeResponse = { blob: Blob } | { error: string };
+export type DecodeRequest = {
+  blob: Blob;
+  /** Return a JPEG thumbnail this wide instead of a full-size bitmap. */
+  thumbnailWidth?: number;
+};
 
-/** Decodes one JPEG XL Blob and re-encodes it as PNG, which every browser can show. */
-onmessage = async ({ data }: MessageEvent<Blob>) => {
-  let response: DecodeResponse;
+export type DecodeResponse =
+  | { bitmap: ImageBitmap; decodeMs: number; convertMs: number }
+  | { thumbnail: Blob; decodeMs: number; convertMs: number }
+  | { error: string };
+
+/**
+ * Decodes one JPEG XL Blob. Pages come back as an ImageBitmap, transferred without copying, which
+ * the page draws on a canvas. Thumbnails are scaled down here, so only a small JPEG leaves the worker.
+ */
+onmessage = async ({ data: { blob, thumbnailWidth } }: MessageEvent<DecodeRequest>) => {
   try {
-    const image = await decode(await data.arrayBuffer());
-    const canvas = new OffscreenCanvas(image.width, image.height);
-    canvas.getContext('2d')!.putImageData(image, 0, 0);
-    response = { blob: await canvas.convertToBlob({ type: 'image/png' }) };
+    let start = performance.now();
+    const image = await decode(await blob.arrayBuffer());
+    const decodeMs = performance.now() - start;
+    start = performance.now();
+    if (thumbnailWidth) {
+      const small = await createImageBitmap(image, { resizeWidth: thumbnailWidth, resizeQuality: 'high' });
+      const canvas = new OffscreenCanvas(small.width, small.height);
+      canvas.getContext('2d')!.drawImage(small, 0, 0);
+      small.close();
+      const thumbnail = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.8 });
+      postMessage({ thumbnail, decodeMs, convertMs: performance.now() - start } satisfies DecodeResponse);
+    } else {
+      const bitmap = await createImageBitmap(image);
+      postMessage({ bitmap, decodeMs, convertMs: performance.now() - start } satisfies DecodeResponse, {
+        transfer: [bitmap],
+      });
+    }
   } catch (error) {
-    response = { error: error instanceof Error ? error.message : String(error) };
+    postMessage({ error: error instanceof Error ? error.message : String(error) } satisfies DecodeResponse);
   }
-  postMessage(response);
 };

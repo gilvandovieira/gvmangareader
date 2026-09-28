@@ -1,75 +1,125 @@
-import type { DecodeResponse } from './worker';
+import { measureDuration } from '../../perf';
+import type { DecodeRequest, DecodeResponse } from './worker';
 
-export type DecodeOptions = {
+/** Priority of work nobody is waiting for, such as thumbnails. Pages use their spread distance. */
+export const BACKGROUND_PRIORITY = 100;
+
+export type JxlJob = {
+  /** Lower runs first. Read whenever the queue is scheduled, so it may change while queued. */
+  priority: () => number;
   signal?: AbortSignal;
-  /** Background jobs (such as thumbnails) use their own worker, so they never delay a page. */
-  background?: boolean;
 };
 
-type Job = {
-  blob: Blob;
-  signal?: AbortSignal;
-  resolve: (blob: Blob) => void;
-  reject: (error: Error) => void;
+type Success = Exclude<DecodeResponse, { error: string }>;
+
+type Pending = JxlJob & {
+  request: DecodeRequest;
+  resolve: (response: Success) => void;
+  reject: (reason: unknown) => void;
 };
 
-const pageLane = createLane();
-const backgroundLane = createLane();
+// A worker's WASM heap grows to about 230 MB for a 2160×3072 page and never shrinks, so there is
+// only one worker, and it is stopped once idle. Starting a new one takes about 20 ms.
+const IDLE_TIMEOUT_MS = 5000;
 
-/** Decodes JPEG XL to a PNG Blob in a Web Worker, loading the WASM decoder on first use. */
-export function decodeJxl(blob: Blob, { signal, background }: DecodeOptions = {}): Promise<Blob> {
-  return (background ? backgroundLane : pageLane)(blob, signal);
+let worker: Worker | undefined;
+let current: Pending | undefined;
+let idleTimer: ReturnType<typeof setTimeout> | undefined;
+const queue: Pending[] = [];
+
+/** Decodes a JPEG XL page to a full-size ImageBitmap. */
+export async function decodeJxlBitmap(blob: Blob, job: JxlJob): Promise<ImageBitmap> {
+  const response = await run({ blob }, job);
+  measureDuration('jxl:to-bitmap', response.convertMs);
+  return (response as { bitmap: ImageBitmap }).bitmap;
 }
 
-/**
- * A worker that decodes one image at a time. Jobs wait here rather than in the worker's message
- * queue, so pages skipped during fast page turns are dropped before they are decoded.
- */
-function createLane(): (blob: Blob, signal?: AbortSignal) => Promise<Blob> {
-  let worker: Worker | undefined;
-  let current: Job | undefined;
-  const queue: Job[] = [];
+/** Decodes a JPEG XL page and returns only a JPEG thumbnail `width` pixels wide. */
+export async function decodeJxlThumbnail(blob: Blob, width: number, job: JxlJob): Promise<Blob> {
+  const response = await run({ blob, thumbnailWidth: width }, job);
+  measureDuration('jxl:resize', response.convertMs);
+  return (response as { thumbnail: Blob }).thumbnail;
+}
 
-  function next(): void {
-    while (!current && queue.length > 0) {
-      const job = queue.shift()!;
-      if (job.signal?.aborted) {
-        job.reject(job.signal.reason);
-      } else {
-        current = job;
-        getWorker().postMessage(job.blob);
-      }
-    }
-  }
+/** Re-sorts waiting jobs after their priorities changed, preempting the running one if needed. */
+export function rescheduleJxl(): void {
+  schedule();
+}
 
-  function finish(settle: (job: Job) => void): void {
-    const job = current;
+function run(request: DecodeRequest, job: JxlJob): Promise<Success> {
+  return new Promise((resolve, reject) => {
+    const { signal } = job;
+    if (signal?.aborted) return reject(signal.reason);
+    const pending: Pending = { ...job, request, resolve, reject };
+    signal?.addEventListener('abort', () => cancel(pending), { once: true });
+    queue.push(pending);
+    schedule();
+  });
+}
+
+function cancel(job: Pending): void {
+  const queued = queue.indexOf(job);
+  if (queued !== -1) {
+    queue.splice(queued, 1);
+  } else if (job === current) {
+    // WASM can't be interrupted mid-decode, but its worker can be terminated.
+    stopWorker();
     current = undefined;
-    if (job) settle(job);
-    next();
+    schedule();
+  } else {
+    return;
   }
+  job.reject(job.signal!.reason);
+}
 
-  function getWorker(): Worker {
-    if (worker) return worker;
-    worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
-    worker.onmessage = ({ data }: MessageEvent<DecodeResponse>) => {
-      finish((job) =>
-        'blob' in data ? job.resolve(data.blob) : job.reject(new Error(`JPEG XL decoding failed: ${data.error}`)),
-      );
-    };
-    // Fires when the worker or its WASM module fails to load. Start a fresh worker for the next job.
-    worker.onerror = (event) => {
-      event.preventDefault();
-      worker?.terminate();
-      worker = undefined;
-      finish((job) => job.reject(new Error('The JPEG XL decoder could not be loaded.')));
-    };
-    return worker;
+function schedule(): void {
+  queue.sort((a, b) => a.priority() - b.priority());
+  if (current && queue.length > 0 && queue[0].priority() < current.priority()) {
+    // Something more urgent is waiting: drop the running decode and run it again later.
+    stopWorker();
+    queue.push(current);
+    current = undefined;
+    queue.sort((a, b) => a.priority() - b.priority());
   }
+  clearTimeout(idleTimer);
+  if (current) return;
+  current = queue.shift();
+  if (current) getWorker().postMessage(current.request);
+  else if (worker) idleTimer = setTimeout(stopWorker, IDLE_TIMEOUT_MS);
+}
 
-  return (blob, signal) =>
-    new Promise((resolve, reject) => {
-      queue.push({ blob, signal, resolve, reject });
-      next();
-    });
+function finish(settle: (job: Pending) => void): void {
+  const job = current;
+  current = undefined;
+  if (job) settle(job);
+  schedule();
+}
+
+function stopWorker(): void {
+  worker?.terminate();
+  worker = undefined;
+}
+
+function getWorker(): Worker {
+  if (worker) return worker;
+  const created = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+  // A terminated worker's last message may still be queued; only the live worker settles jobs.
+  created.onmessage = ({ data }: MessageEvent<DecodeResponse>) => {
+    if (created !== worker) return;
+    if ('error' in data) {
+      finish((job) => job.reject(new Error(`JPEG XL decoding failed: ${data.error}`)));
+    } else {
+      measureDuration('jxl:decode', data.decodeMs);
+      finish((job) => job.resolve(data));
+    }
+  };
+  // Fires when the worker or its WASM module fails to load. The next job starts a fresh worker.
+  created.onerror = (event) => {
+    event.preventDefault();
+    if (created !== worker) return;
+    stopWorker();
+    finish((job) => job.reject(new Error('The JPEG XL decoder could not be loaded.')));
+  };
+  worker = created;
+  return created;
 }

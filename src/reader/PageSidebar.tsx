@@ -1,8 +1,8 @@
 import type JSZip from 'jszip';
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { readPage } from '../cbz/cbz';
+import { BACKGROUND_PRIORITY } from '../image/jpegxl/decodeJxl';
 import { makeThumbnail } from '../image/makeThumbnail';
-import { prepareImage } from '../image/prepareImage';
 import type { Page, SidebarPosition } from '../model/manga';
 
 // Twice the displayed width, for high-density screens.
@@ -117,9 +117,8 @@ function useThumbnailUrl(zip: JSZip, page: Page, enabled: boolean): { url?: stri
     const controller = new AbortController();
     const { signal } = controller;
     readPage(zip, page)
-      .then((blob) => prepareImage(blob, { signal, background: true }))
-      // The full-size image is dropped here; only the small JPEG gets a Blob URL.
-      .then((blob) => makeThumbnail(blob, THUMBNAIL_WIDTH))
+      // Only the small JPEG gets a Blob URL; the full-size image never leaves makeThumbnail.
+      .then((blob) => makeThumbnail(blob, THUMBNAIL_WIDTH, { signal, priority: () => BACKGROUND_PRIORITY }))
       .then(
         (blob) => {
           if (!signal.aborted) setThumbnail({ url: URL.createObjectURL(blob) });

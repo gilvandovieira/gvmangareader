@@ -7,13 +7,24 @@ async function openFixture(page: Page) {
   await page.locator('input[type=file]').setInputFiles(FIXTURE);
 }
 
-/** Waits until page `n` is fully shown and returns the MIME type of the Blob behind the `<img>`. */
+/**
+ * Waits until page `n` is fully shown. Returns how: `canvas` for a page decoded by the WASM
+ * fallback, otherwise the MIME type of the Blob behind the `<img>`.
+ */
 async function expectShown(page: Page, n: number, total = 5): Promise<string> {
   await expect(page.getByText(`${n} / ${total}`)).toBeVisible();
   await expect(page.locator('[aria-busy=true]')).toHaveCount(0);
-  const image = page.getByRole('img', { name: `Page ${n}` });
-  await expect.poll(() => image.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth)).toBe(300);
-  return image.evaluate(async (el: HTMLImageElement) => (await (await fetch(el.src)).blob()).type);
+  const image = page.getByRole('img', { name: `Page ${n}`, exact: true });
+  await expect
+    .poll(() =>
+      image.evaluate((el: HTMLImageElement | HTMLCanvasElement) =>
+        el instanceof HTMLCanvasElement ? el.width : el.complete && el.naturalWidth,
+      ),
+    )
+    .toBe(300);
+  return image.evaluate(async (el: HTMLImageElement | HTMLCanvasElement) =>
+    el instanceof HTMLCanvasElement ? 'canvas' : (await (await fetch(el.src)).blob()).type,
+  );
 }
 
 test('discovers .jxl entries as image/jxl pages', async ({ page }) => {
@@ -37,7 +48,7 @@ test('discovers .jxl entries as image/jxl pages', async ({ page }) => {
 });
 
 test('shows JXL, PNG and JPEG pages and keeps working after a broken JXL page', async ({ page }) => {
-  const jxlShownAs = test.info().project.name === 'native-jxl' ? 'image/jxl' : 'image/png';
+  const jxlShownAs = test.info().project.name === 'native-jxl' ? 'image/jxl' : 'canvas';
   const next = page.getByRole('button', { name: 'Next page' });
   const previous = page.getByRole('button', { name: 'Previous page' });
   await openFixture(page);
@@ -118,7 +129,10 @@ test.describe('double-page mode', () => {
     await expect(page.locator('[aria-busy=true]')).toHaveCount(0);
     const images = await page.getByRole('img', { name: /^Page \d+$/ }).all();
     const placed = await Promise.all(
-      images.map(async (image) => ({ name: await image.getAttribute('alt'), x: (await image.boundingBox())!.x })),
+      images.map(async (image) => ({
+        name: (await image.getAttribute('alt')) ?? (await image.getAttribute('aria-label')),
+        x: (await image.boundingBox())!.x,
+      })),
     );
     return placed.sort((a, b) => a.x - b.x).map(({ name }) => name!);
   }
@@ -227,22 +241,7 @@ test.describe('page sidebar', () => {
   });
 
   test('loads thumbnails lazily and releases their Blob URLs when the book closes', async ({ page }) => {
-    await page.addInitScript(() => {
-      const live = new Set<string>();
-      Object.assign(window, { liveUrls: live });
-      const create = URL.createObjectURL.bind(URL);
-      const revoke = URL.revokeObjectURL.bind(URL);
-      URL.createObjectURL = (object) => {
-        const url = create(object);
-        live.add(url);
-        return url;
-      };
-      URL.revokeObjectURL = (url) => {
-        live.delete(url);
-        revoke(url);
-      };
-    });
-    const liveUrls = () => page.evaluate(() => [...(window as unknown as { liveUrls: Set<string> }).liveUrls]);
+    await trackBlobUrls(page);
     const loadedThumbnails = sidebar(page).locator('img');
 
     await openGeneratedBook(page, 60);
@@ -254,15 +253,107 @@ test.describe('page sidebar', () => {
 
     await thumbnail(page, 60).scrollIntoViewIfNeeded();
     await expect(thumbnail(page, 60).locator('img')).toBeVisible();
-    // Only the small thumbnails and the page on screen hold a Blob URL, never a full-size decode.
-    expect(await liveUrls()).toHaveLength((await loadedThumbnails.count()) + 1);
+    // Thumbnails are small JPEGs; the only full-size page URL is the page on screen.
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const live = (window as unknown as { liveUrls: Map<string, string> }).liveUrls;
+          const shown = document.querySelectorAll('#page-sidebar img').length;
+          return [...live.values()].filter((type) => type === 'image/jpeg').length - shown;
+        }),
+      )
+      .toBe(0);
+    expect(await liveUrls(page, 'image/png')).toHaveLength(1);
 
-    const bookUrls = await liveUrls();
+    const bookUrls = await liveUrls(page);
     await page.locator('input[type=file]').setInputFiles(FIXTURE);
     await expectShown(page, 1);
-    expect((await liveUrls()).filter((url) => bookUrls.includes(url))).toEqual([]);
+    expect((await liveUrls(page)).filter((url) => bookUrls.includes(url))).toEqual([]);
   });
 });
+
+test.describe('JPEG XL decoder queue', () => {
+  test.skip(() => test.info().project.name === 'native-jxl', 'Same worker in both projects; run once.');
+
+  /** Runs `body` in the page with the decoder module and the fixture's first page (a JXL). */
+  async function withDecoder<T>(page: Page, body: string): Promise<T> {
+    await page.goto('/');
+    return page.evaluate(async (body) => {
+      const decoderModule = '/src/image/jpegxl/decodeJxl.ts';
+      const decoder = await import(decoderModule);
+      const cbzModule = '/src/cbz/cbz.ts';
+      const { openCbz, readPage } = await import(cbzModule);
+      const data = await (await fetch('/tests/fixtures/mixed.cbz')).blob();
+      const { manga, zip } = await openCbz(new File([data], 'mixed.cbz'));
+      const jxl = await readPage(zip, manga.pages[0]);
+      const decodes = () => performance.getEntriesByName('jxl:decode').length;
+      return new Function('decoder', 'jxl', 'decodes', `return (async () => { ${body} })()`)(decoder, jxl, decodes);
+    }, body);
+  }
+
+  test('runs pages before thumbnails, even one that already started', async ({ page }) => {
+    const order = await withDecoder<string[]>(
+      page,
+      `const order = [];
+       const thumbnail = decoder.decodeJxlThumbnail(jxl, 64, { priority: () => decoder.BACKGROUND_PRIORITY })
+         .then((blob) => order.push('thumbnail ' + blob.type));
+       const page = decoder.decodeJxlBitmap(jxl, { priority: () => 0 })
+         .then((bitmap) => order.push('page ' + bitmap.width));
+       await Promise.all([thumbnail, page]);
+       return order;`,
+    );
+    expect(order).toEqual(['page 300', 'thumbnail image/jpeg']);
+  });
+
+  test('drops aborted jobs, whether queued or running', async ({ page }) => {
+    const result = await withDecoder<{ queued: string; running: string; after: number; decoded: number }>(
+      page,
+      `const before = decodes();
+       const outcome = (promise) => promise.then(() => 'resolved', (error) => error.name);
+       const first = decoder.decodeJxlBitmap(jxl, { priority: () => 0 });
+       const queuedController = new AbortController();
+       const queued = outcome(decoder.decodeJxlBitmap(jxl, { priority: () => 1, signal: queuedController.signal }));
+       queuedController.abort();
+       await first;
+       const runningController = new AbortController();
+       const running = outcome(decoder.decodeJxlBitmap(jxl, { priority: () => 0, signal: runningController.signal }));
+       runningController.abort();
+       const after = (await decoder.decodeJxlBitmap(jxl, { priority: () => 0 })).width;
+       return { queued: await queued, running: await running, after, decoded: decodes() - before };`,
+    );
+    expect(result).toEqual({ queued: 'AbortError', running: 'AbortError', after: 300, decoded: 2 });
+  });
+});
+
+/** Records which Blob URLs are alive, and the MIME type of each. */
+async function trackBlobUrls(page: Page) {
+  await page.addInitScript(() => {
+    const live = new Map<string, string>();
+    Object.assign(window, { liveUrls: live });
+    const create = URL.createObjectURL.bind(URL);
+    const revoke = URL.revokeObjectURL.bind(URL);
+    URL.createObjectURL = (object) => {
+      const url = create(object);
+      live.set(url, object instanceof Blob ? object.type : '');
+      return url;
+    };
+    URL.revokeObjectURL = (url) => {
+      live.delete(url);
+      revoke(url);
+    };
+  });
+}
+
+/** Blob URLs alive now, optionally only those of one MIME type. */
+function liveUrls(page: Page, type?: string): Promise<string[]> {
+  return page.evaluate(
+    (type) =>
+      [...(window as unknown as { liveUrls: Map<string, string> }).liveUrls]
+        .filter(([, urlType]) => type === undefined || urlType === type)
+        .map(([url]) => url),
+    type,
+  );
+}
 
 /** Builds a CBZ of solid-color PNG pages in the browser and opens it. */
 async function openGeneratedBook(page: Page, pageCount: number) {

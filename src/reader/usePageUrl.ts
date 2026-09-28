@@ -4,24 +4,34 @@ import { readPage } from '../cbz/cbz';
 import { prepareImage } from '../image/prepareImage';
 import type { Page } from '../model/manga';
 
-type LoadedPage = { page?: Page; url?: string; error?: string };
+/** A page ready to paint: a Blob URL for `<img>`, or a bitmap decoded by the WASM fallback. */
+export type ShownImage = { url: string } | { bitmap: ImageBitmap };
+
+type LoadedPage = { page?: Page; image?: ShownImage; error?: string };
 
 /**
- * Inflates one page, makes it displayable and exposes it as a Blob URL. The previous URL stays in
- * `url` until the next page is ready, so page turns don't flash empty, and is revoked only after it
- * has left the DOM.
+ * Inflates one page and makes it displayable. The previous image stays in `image` until the next
+ * page is ready, so page turns don't flash empty, and is released only after it has left the DOM.
  */
-export function usePageUrl(zip: JSZip, page: Page): { url?: string; error?: string; loading: boolean } {
+export function usePageUrl(
+  zip: JSZip,
+  page: Page,
+): { shown?: Page; image?: ShownImage; error?: string; loading: boolean } {
   const [loaded, setLoaded] = useState<LoadedPage>({});
 
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
     readPage(zip, page)
-      .then((blob) => prepareImage(blob, { signal }))
+      .then((blob) => prepareImage(blob, { signal, priority: () => 0 }))
       .then(
-        (blob) => {
-          if (!signal.aborted) setLoaded({ page, url: URL.createObjectURL(blob) });
+        (displayable) => {
+          if (signal.aborted) {
+            if ('bitmap' in displayable) displayable.bitmap.close();
+            return;
+          }
+          const image = 'bitmap' in displayable ? displayable : { url: URL.createObjectURL(displayable.blob) };
+          setLoaded({ page, image });
         },
         (error: unknown) => {
           if (!signal.aborted) setLoaded({ page, error: error instanceof Error ? error.message : String(error) });
@@ -30,14 +40,16 @@ export function usePageUrl(zip: JSZip, page: Page): { url?: string; error?: stri
     return () => controller.abort();
   }, [zip, page]);
 
-  // Cleanup runs after the next URL is committed, or on unmount.
+  // Cleanup runs after the next image is committed, or on unmount.
   useEffect(() => {
-    const { url } = loaded;
+    const { image } = loaded;
     return () => {
-      if (url) URL.revokeObjectURL(url);
+      if (!image) return;
+      if ('bitmap' in image) image.bitmap.close();
+      else URL.revokeObjectURL(image.url);
     };
   }, [loaded]);
 
   const current = loaded.page === page;
-  return { url: loaded.url, error: current ? loaded.error : undefined, loading: !current };
+  return { shown: loaded.page, image: loaded.image, error: current ? loaded.error : undefined, loading: !current };
 }

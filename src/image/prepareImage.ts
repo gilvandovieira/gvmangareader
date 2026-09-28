@@ -1,11 +1,14 @@
-import { decodeJxl, type DecodeOptions } from './jpegxl/decodeJxl';
+import { decodeJxlBitmap, type JxlJob } from './jpegxl/decodeJxl';
 import { supportsNativeJxl } from './jpegxl/supportsNativeJxl';
 
+/** A page ready for the screen: a Blob for `<img>`, or pixels decoded by the WASM fallback. */
+export type Displayable = { blob: Blob } | { bitmap: ImageBitmap };
+
 /**
- * Returns a Blob an `<img>` can show: the original, or for JPEG XL in a browser without native
- * support, a copy decoded by the WASM fallback.
+ * Returns the original Blob for anything the browser decodes itself, including JPEG XL where it is
+ * supported natively. Other JPEG XL is decoded by the WASM fallback straight to an ImageBitmap.
  */
-export async function prepareImage(blob: Blob, options?: DecodeOptions): Promise<Blob> {
-  if (blob.type !== 'image/jxl' || (await supportsNativeJxl())) return blob;
-  return decodeJxl(blob, options);
+export async function prepareImage(blob: Blob, job: JxlJob): Promise<Displayable> {
+  if (blob.type !== 'image/jxl' || (await supportsNativeJxl())) return { blob };
+  return { bitmap: await decodeJxlBitmap(blob, job) };
 }
