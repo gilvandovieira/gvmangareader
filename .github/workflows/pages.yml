@@ -33,6 +33,10 @@ jobs:
       # Runs the TypeScript check, then the Vite production build.
       - run: pnpm build
 
+      # Unit tests run in Node; end-to-end tests need Playwright's Chromium and its system libraries.
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test
+
       - if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v5
         with:
