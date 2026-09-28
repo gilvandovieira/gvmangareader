@@ -1,8 +1,8 @@
-import type JSZip from 'jszip';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FitMode, Page, ReadingDirection } from '../model/manga';
 import { measureSince } from '../perf';
-import { usePageUrl } from './usePageUrl';
+import type { PageCache } from './pageCache';
+import { usePreparedPage } from './usePreparedPage';
 
 // The spread fits the viewport (contain), its width (fit-width) or its height (fit-height).
 const SPREAD_CLASSES: Record<FitMode, string> = {
@@ -20,14 +20,14 @@ const IMAGE_CLASSES: Record<FitMode, string> = {
 const SPINE_CLASSES = ['object-right', 'object-left'];
 
 type Props = {
-  zip: JSZip;
+  cache: PageCache;
   /** The pages of the current spread, from left to right on screen. */
   pages: Page[];
   fitMode: FitMode;
   direction: ReadingDirection;
 };
 
-export function PageView({ zip, pages, fitMode, direction }: Props) {
+export function PageView({ cache, pages, fitMode, direction }: Props) {
   const viewport = useRef<HTMLDivElement>(null);
   const spreadKey = pages.map((page) => page.index).join();
   const turn = useRef({ spreadKey: '', start: 0, painted: new Set<number>() });
@@ -55,7 +55,7 @@ export function PageView({ zip, pages, fitMode, direction }: Props) {
           // Keyed by slot, so each side keeps showing its previous page until the next one is ready.
           <PageImage
             key={slot}
-            zip={zip}
+            cache={cache}
             page={page}
             onPainted={onPainted}
             className={`${IMAGE_CLASSES[fitMode]} ${pages.length === 2 ? SPINE_CLASSES[slot] : ''}`}
@@ -67,14 +67,14 @@ export function PageView({ zip, pages, fitMode, direction }: Props) {
 }
 
 type PageImageProps = {
-  zip: JSZip;
+  cache: PageCache;
   page: Page;
   className: string;
   onPainted: (index: number) => void;
 };
 
-function PageImage({ zip, page, className, onPainted }: PageImageProps) {
-  const { shown, image: prepared, error, loading } = usePageUrl(zip, page);
+function PageImage({ cache, page, className, onPainted }: PageImageProps) {
+  const { shown, prepared, error, loading } = usePreparedPage(cache, page);
   const [undecodableUrl, setUndecodableUrl] = useState<string>();
   const number = page.index + 1;
   const messageClass = 'm-auto max-w-sm min-w-0 flex-1 px-4 text-center text-sm';

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { Cbz } from '../cbz/cbz';
 import {
   FIT_MODES,
@@ -12,6 +12,7 @@ import {
 } from '../model/manga';
 import { loadPreferences, savePreferences } from '../storage/preferences';
 import { loadProgress, saveProgress } from '../storage/progress';
+import { createPageCache } from './pageCache';
 import { PageSidebar } from './PageSidebar';
 import { PageView } from './PageView';
 import { leftToRight, spreadAt, stepSpread } from './spreads';
@@ -43,8 +44,22 @@ export function Reader({ cbz: { manga, zip }, actions }: Props) {
   const { direction, fitMode, readingMode, spreadStart, sidebarOpen, sidebarPosition } = preferences;
   const spread = spreadAt(index, total, { mode: readingMode, start: spreadStart });
 
+  const cache = useMemo(() => createPageCache(zip, manga.pages), [zip, manga.pages]);
+
   useEffect(() => savePreferences(preferences), [preferences]);
   useEffect(() => saveProgress(manga.id, index), [manga.id, index]);
+  useEffect(() => () => cache.dispose(), [cache]);
+
+  // Keep the current spread, then preload the next and the previous one.
+  useEffect(() => {
+    const layout = { mode: readingMode, start: spreadStart };
+    const current = spreadAt(index, total, layout);
+    const neighbors = [true, false]
+      .map((forward) => stepSpread(index, forward, total, layout))
+      .filter((first) => first !== current[0])
+      .map((first) => spreadAt(first, total, layout));
+    cache.setWindow([current, ...neighbors]);
+  }, [cache, index, total, readingMode, spreadStart]);
 
   /** Turns the page toward a physical side, so ← always means "the page on the left". */
   const turn = useCallback(
@@ -147,6 +162,7 @@ export function Reader({ cbz: { manga, zip }, actions }: Props) {
       <div className={`flex min-h-0 flex-1 ${sidebarPosition === 'right' ? 'flex-row-reverse' : ''}`}>
         <PageSidebar
           zip={zip}
+          cache={cache}
           pages={manga.pages}
           current={spread}
           open={sidebarOpen}
@@ -155,7 +171,7 @@ export function Reader({ cbz: { manga, zip }, actions }: Props) {
           onMove={(position) => setPreferences((p) => ({ ...p, sidebarPosition: position }))}
         />
         <PageView
-          zip={zip}
+          cache={cache}
           pages={leftToRight(spread, direction).map((i) => manga.pages[i])}
           fitMode={fitMode}
           direction={direction}

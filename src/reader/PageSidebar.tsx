@@ -4,12 +4,14 @@ import { readPage } from '../cbz/cbz';
 import { BACKGROUND_PRIORITY } from '../image/jpegxl/decodeJxl';
 import { makeThumbnail } from '../image/makeThumbnail';
 import type { Page, SidebarPosition } from '../model/manga';
+import type { PageCache } from './pageCache';
 
 // Twice the displayed width, for high-density screens.
 const THUMBNAIL_WIDTH = 224;
 
 type Props = {
   zip: JSZip;
+  cache: PageCache;
   pages: Page[];
   /** Indexes of the pages in the current spread. */
   current: number[];
@@ -23,7 +25,7 @@ type Props = {
  * Thumbnails of every page. Collapsing only hides the sidebar, so loaded thumbnails survive it;
  * they are released when the reader closes.
  */
-export function PageSidebar({ zip, pages, current, open, position, onSelect, onMove }: Props) {
+export function PageSidebar({ zip, cache, pages, current, open, position, onSelect, onMove }: Props) {
   const list = useRef<HTMLOListElement>(null);
   const currentItem = useRef<HTMLLIElement>(null);
   const first = current[0];
@@ -61,7 +63,7 @@ export function PageSidebar({ zip, pages, current, open, position, onSelect, onM
               }
               onClick={() => onSelect(page.index)}
             >
-              <Thumbnail zip={zip} page={page} root={list} />
+              <Thumbnail zip={zip} cache={cache} page={page} root={list} />
               {page.index + 1}
             </button>
           </li>
@@ -71,12 +73,12 @@ export function PageSidebar({ zip, pages, current, open, position, onSelect, onM
   );
 }
 
-type ThumbnailProps = { zip: JSZip; page: Page; root: RefObject<HTMLElement | null> };
+type ThumbnailProps = { zip: JSZip; cache: PageCache; page: Page; root: RefObject<HTMLElement | null> };
 
-function Thumbnail({ zip, page, root }: ThumbnailProps) {
+function Thumbnail({ zip, cache, page, root }: ThumbnailProps) {
   const box = useRef<HTMLDivElement>(null);
   const [near, setNear] = useState(false);
-  const { url, error } = useThumbnailUrl(zip, page, near);
+  const { url, error } = useThumbnailUrl(zip, cache, page, near);
 
   // Load only thumbnails within half a sidebar height of the visible ones. A hidden sidebar
   // intersects nothing, so collapsing it also cancels pending loads.
@@ -107,8 +109,11 @@ function Thumbnail({ zip, page, root }: ThumbnailProps) {
   );
 }
 
-/** Creates the thumbnail once `enabled` turns true, and keeps its Blob URL until unmount. */
-function useThumbnailUrl(zip: JSZip, page: Page, enabled: boolean): { url?: string; error?: string } {
+/**
+ * Creates the thumbnail once `enabled` turns true, and keeps its Blob URL until unmount. Waits until
+ * the pages being read are ready, so thumbnails never compete with them.
+ */
+function useThumbnailUrl(zip: JSZip, cache: PageCache, page: Page, enabled: boolean): { url?: string; error?: string } {
   const [thumbnail, setThumbnail] = useState<{ url?: string; error?: string }>({});
   const settled = thumbnail.url !== undefined || thumbnail.error !== undefined;
 
@@ -116,9 +121,21 @@ function useThumbnailUrl(zip: JSZip, page: Page, enabled: boolean): { url?: stri
     if (!enabled || settled) return;
     const controller = new AbortController();
     const { signal } = controller;
-    readPage(zip, page)
-      // Only the small JPEG gets a Blob URL; the full-size image never leaves makeThumbnail.
-      .then((blob) => makeThumbnail(blob, THUMBNAIL_WIDTH, { signal, priority: () => BACKGROUND_PRIORITY }))
+    const job = { signal, priority: () => BACKGROUND_PRIORITY };
+    cache
+      .whenIdle()
+      .then(async () => {
+        signal.throwIfAborted();
+        // A page already decoded for reading is only scaled down, not decoded again.
+        const decoded = cache.peek(page.index);
+        if (!decoded) return makeThumbnail(await readPage(zip, page), THUMBNAIL_WIDTH, job);
+        const release = cache.hold(page.index);
+        try {
+          return await makeThumbnail(decoded, THUMBNAIL_WIDTH, job);
+        } finally {
+          release();
+        }
+      })
       .then(
         (blob) => {
           if (!signal.aborted) setThumbnail({ url: URL.createObjectURL(blob) });
@@ -128,7 +145,7 @@ function useThumbnailUrl(zip: JSZip, page: Page, enabled: boolean): { url?: stri
         },
       );
     return () => controller.abort();
-  }, [zip, page, enabled, settled]);
+  }, [zip, cache, page, enabled, settled]);
 
   useEffect(() => {
     const { url } = thumbnail;

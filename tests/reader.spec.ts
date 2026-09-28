@@ -253,7 +253,7 @@ test.describe('page sidebar', () => {
 
     await thumbnail(page, 60).scrollIntoViewIfNeeded();
     await expect(thumbnail(page, 60).locator('img')).toBeVisible();
-    // Thumbnails are small JPEGs; the only full-size page URL is the page on screen.
+    // Thumbnails are small JPEGs; full-size page URLs exist only for the cached window (pages 1–2).
     await expect
       .poll(() =>
         page.evaluate(() => {
@@ -263,12 +263,51 @@ test.describe('page sidebar', () => {
         }),
       )
       .toBe(0);
-    expect(await liveUrls(page, 'image/png')).toHaveLength(1);
+    expect(await liveUrls(page, 'image/png')).toHaveLength(2);
 
     const bookUrls = await liveUrls(page);
     await page.locator('input[type=file]').setInputFiles(FIXTURE);
     await expectShown(page, 1);
     expect((await liveUrls(page)).filter((url) => bookUrls.includes(url))).toEqual([]);
+  });
+});
+
+test.describe('page cache', () => {
+  const prepared = (page: Page) =>
+    page.evaluate(() =>
+      performance.getEntriesByName('page:prepare').map((entry) => (entry as PerformanceMeasure).detail.page + 1),
+    );
+
+  test('preloads the next and previous spreads and keeps no other page', async ({ page }) => {
+    await trackBlobUrls(page);
+    await openGeneratedBook(page, 60);
+    await expectShown(page, 1, 60);
+    await expect.poll(() => prepared(page)).toEqual([1, 2]);
+
+    await page.getByRole('navigation', { name: 'Page thumbnails' }).getByRole('button', { name: 'Page 30', exact: true }).click();
+    await expectShown(page, 30, 60);
+    await expect.poll(async () => (await prepared(page)).slice(2).sort()).toEqual([29, 30, 31]);
+    await expect.poll(() => liveUrls(page, 'image/png')).toHaveLength(3);
+
+    await page.getByRole('button', { name: 'Double' }).click();
+    await expect(page.getByText('30–31 / 60')).toBeVisible();
+    // Spreads 28–29, 30–31 and 32–33.
+    await expect.poll(() => liveUrls(page, 'image/png')).toHaveLength(6);
+  });
+
+  test('shows a preloaded JXL page without decoding it again', async ({ page }) => {
+    const next = page.getByRole('button', { name: 'Next page' });
+    await openFixture(page);
+    await page.getByRole('button', { name: 'Thumbnails' }).click(); // so only pages are decoded
+    for (let n = 1; n <= 3; n++) await next.click();
+    await expect(page.getByText('4 / 5')).toBeVisible();
+    await expect.poll(() => prepared(page)).toContain(5);
+    const decodes = await page.evaluate(() => performance.getEntriesByName('jxl:decode').length);
+
+    await next.click();
+    await expectShown(page, 5);
+    expect((await prepared(page)).filter((n) => n === 5)).toHaveLength(1);
+    expect(await page.evaluate(() => performance.getEntriesByName('jxl:decode').length)).toBe(decodes);
   });
 });
 
