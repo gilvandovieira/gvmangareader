@@ -85,7 +85,7 @@ export function createPageCache(zip: JSZip, pages: Page[]) {
   }
 
   function notifyIfIdle(): void {
-    if ([...entries.values()].some((entry) => !entry.settled)) return;
+    if (![...window.keys()].every((index) => entries.get(index)?.settled)) return;
     const waiters = idleWaiters;
     idleWaiters = [];
     waiters.forEach((resolve) => resolve());
@@ -101,14 +101,20 @@ export function createPageCache(zip: JSZip, pages: Page[]) {
     },
 
     /**
-     * Sets the pages to keep, as spreads from most to least urgent, and starts loading them.
-     * Pages that left the window are aborted or released unless they are on screen.
+     * Sets the pages to keep, as spreads from most to least urgent, and loads them. Pages that left
+     * the window are aborted or released unless they are on screen. Neighbors start loading only
+     * once the current spread is ready, so preloading never slows down the page being opened.
      */
-    setWindow(spreads: number[][]): void {
-      window = new Map(spreads.flatMap((spread, priority) => spread.map((index) => [index, priority] as const)));
+    setWindow([current, ...neighbors]: number[][]): void {
+      const next = new Map(
+        [current, ...neighbors].flatMap((spread, priority) => spread.map((index) => [index, priority] as const)),
+      );
+      window = next;
       for (const [index, entry] of entries) if (!window.has(index) && entry.holds === 0) evict(index);
-      for (const index of window.keys()) void load(index).catch(() => {});
       rescheduleJxl();
+      void Promise.allSettled(current.map(load)).then(() => {
+        if (window === next) for (const index of neighbors.flat()) void load(index).catch(() => {});
+      });
     },
 
     /** Keeps a page's resources alive while it is on screen. Returns the release function. */
@@ -122,7 +128,7 @@ export function createPageCache(zip: JSZip, pages: Page[]) {
       };
     },
 
-    /** Resolves once no page in the window is still loading, so background work can start. */
+    /** Resolves once every page in the window is loaded, so background work can start. */
     whenIdle(): Promise<void> {
       return new Promise((resolve) => {
         idleWaiters.push(resolve);
