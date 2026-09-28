@@ -7,7 +7,7 @@ A manga reader for `.cbz` files that runs entirely in your browser. There is no 
 ## Features
 
 - Open a local `.cbz` file.
-- Pages are decompressed one at a time, only when shown, so large volumes open quickly.
+- Pages are decompressed only when needed: the current spread first, then the next and previous ones in the background, so large volumes open quickly and page turns are immediate.
 - Pages are ordered with natural sort (`page2` comes before `page10`).
 - Right-to-left (manga) or left-to-right reading direction.
 - Fit modes: **Contain** (whole page), **Width** and **Height**.
@@ -44,9 +44,9 @@ Other entries (`ComicInfo.xml`, text files, `__MACOSX/` and other hidden files) 
 
 ### JPEG XL
 
-Most browsers can't show JPEG XL yet. The reader tests this once per visit by decoding a tiny JXL image. Where it fails, JXL pages are decoded by [libjxl compiled to WebAssembly](https://github.com/jamsinclair/jSquash/tree/main/packages/jxl) in a Web Worker and shown as PNG. The decoder (about 320 kB gzipped) is downloaded only when the first such page is opened.
+Most browsers can't show JPEG XL yet. The reader tests this once per visit by decoding a tiny JXL image. Where it fails, JXL pages are decoded by [libjxl compiled to WebAssembly](https://github.com/jamsinclair/jSquash/tree/main/packages/jxl) in a Web Worker, which hands the decoded pixels straight to a `<canvas>`. The decoder (about 320 kB gzipped) is downloaded only when the first such page is opened.
 
-The WASM decoder is single-threaded: a 2160×3072 page takes about 1.3 s to appear, a 1350×1920 page about 0.8 s. Native decoding is roughly three times faster.
+The reader keeps the current spread ready and preloads the next and the previous one, so turning pages while reading shows the new page in about 30 ms, whichever decoder is used. Only a jump elsewhere in the book, or paging faster than pages decode, waits for decoding. The WASM decoder is single-threaded and takes about 0.85 s for a 2160×3072 page (two of them for a double spread); native decoding in Chromium takes about 0.2 s.
 
 ## Reading progress
 
@@ -73,7 +73,7 @@ Stack: React, TypeScript, Vite, Tailwind CSS, [JSZip](https://stuk.github.io/jsz
 
 The app is a static site published to GitHub Pages by [`.github/workflows/pages.yml`](.github/workflows/pages.yml):
 
-- **Pull requests:** install dependencies, typecheck and build.
-- **Pushes to `main`** (or a manual run): the same, then deploy `dist/` to GitHub Pages.
+- **Pull requests:** install dependencies, typecheck, build, and run the unit and end-to-end tests (Playwright installs its Chromium in CI).
+- **Pushes to `main`** (or a manual run): the same, then deploy `dist/` to GitHub Pages. A failing test stops the deployment.
 
 Vite is configured with `base: './'`, so the build uses relative asset paths and works under any repository name or path. In the repository settings, **Pages → Source** must be set to **GitHub Actions**.
